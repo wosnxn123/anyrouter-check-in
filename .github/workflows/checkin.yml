@@ -12,7 +12,7 @@ on:
 
 jobs:
   checkin:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     environment: production
     env:
       PYTHONIOENCODING: utf-8
