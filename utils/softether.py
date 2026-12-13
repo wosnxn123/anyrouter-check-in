@@ -345,7 +345,14 @@ class Runtime:
 			'Allow 127.0.0.1\nUser nobody\nGroup nogroup\nLogLevel Error\n'
 			'DisableViaHeader Yes\n',
 		)
-		self.start('ip', 'netns', 'exec', ns, 'tinyproxy', '-d', '-c', str(proxy_config), label='tinyproxy')
+		# Copy the system binary into our private runtime directory so Ubuntu 26.04+'s
+		# /etc/apparmor.d/tinyproxy daemon profile does not block reading proxy_config.
+		tinyproxy_src = shutil.which('tinyproxy')
+		if not tinyproxy_src:
+			raise SetupError('tinyproxy binary not found')
+		tinyproxy_bin = root / 'tinyproxy'
+		shutil.copy2(tinyproxy_src, tinyproxy_bin)
+		self.start('ip', 'netns', 'exec', ns, str(tinyproxy_bin), '-d', '-c', str(proxy_config), label='tinyproxy')
 		unix_socket = root / 'proxy.sock'
 		self.start(
 			'ip',
