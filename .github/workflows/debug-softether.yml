@@ -13,13 +13,16 @@ jobs:
         env:
           SOFTETHER_VPN_CONFIG: ${{ secrets.SOFTETHER_VPN_CONFIG }}
         run: |
-          sudo -E python3 - <<'PY'
+          printf '%s' "${SOFTETHER_VPN_CONFIG}" > /tmp/se.vpn
+          chmod 600 /tmp/se.vpn
+          sudo python3 - <<'PY'
           import os, subprocess, tempfile, time, shutil, sys
           from pathlib import Path
           sys.path.insert(0, '.')
           import utils.softether as se
 
-          raw = os.environ.get('SOFTETHER_VPN_CONFIG', '')
+          raw = Path('/tmp/se.vpn').read_text(encoding='utf-8')
+          Path('/tmp/se.vpn').unlink(missing_ok=True)
           print('config_len:', len(raw), 'lines:', len(raw.splitlines()))
           se.ensure_dependencies()
           root = Path(tempfile.mkdtemp(prefix='checkin-se-', dir='/run'))
