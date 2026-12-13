@@ -1,0 +1,90 @@
+name: Debug SoftEther Proxy
+on:
+  workflow_dispatch:
+
+jobs:
+  debug-softether:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Diagnose SoftEther setup
+        env:
+          SOFTETHER_VPN_CONFIG: ${{ secrets.SOFTETHER_VPN_CONFIG }}
+        run: |
+          sudo -E python3 - <<'PY'
+          import os, subprocess, tempfile, time, shutil, sys
+          from pathlib import Path
+          sys.path.insert(0, '.')
+          import utils.softether as se
+
+          raw = os.environ.get('SOFTETHER_VPN_CONFIG', '')
+          print('config_len:', len(raw), 'lines:', len(raw.splitlines()))
+          se.ensure_dependencies()
+          root = Path(tempfile.mkdtemp(prefix='checkin-se-', dir='/run'))
+          token = root.name.removeprefix('checkin-se-')
+          ns, bridge, peer, adapter = f'ci-se-{token}', f'cb{token}', f'cv{token}', f'c{token}'
+          profile = se.prepare_profile(raw, adapter)
+          archive = root / 'client.tar.gz'
+          se.run('curl', '-fLsS', '--retry', '3', '-o', str(archive), se.DOWNLOAD_URL, timeout=120)
+          import tarfile
+          with tarfile.open(archive) as bundle:
+              bundle.extractall(root, filter='data')
+          client = root / 'vpnclient'
+          se.run('make', '-C', str(client), timeout=120)
+          se.write_private(client / 'vpn_client.config', 'declare root\n{\n declare Config\n {\n  bool AllowRemoteConfig false\n  bool UseKeepConnect false\n }\n}\n')
+          se.write_private(root / 'account.vpn', profile)
+          vpn = subprocess.Popen([str(client / 'vpnclient'), 'execsvc'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          def vpncmd(*args):
+              return subprocess.run([str(client / 'vpncmd'), '127.0.0.1:9930', '/CLIENT', '/CMD', *args], capture_output=True, text=True)
+          for _ in range(30):
+              if vpncmd('NicList').returncode == 0:
+                  break
+              time.sleep(1)
+          vpncmd('RemoteDisable')
+          vpncmd('NicCreate', adapter)
+          r = vpncmd('AccountImport', '/' + str(root / 'account.vpn'))
+          print('AccountImport rc:', r.returncode)
+          (root / 'account.vpn').unlink(missing_ok=True)
+          vpncmd('AccountNicSet', se.ACCOUNT, f'/NICNAME:{adapter}')
+          vpncmd('AccountStartupRemove', se.ACCOUNT)
+          vpncmd('AccountRetrySet', se.ACCOUNT, '/NUM:999', '/INTERVAL:5')
+          tap = f'vpn_{adapter}'
+          for _ in range(15):
+              if Path(f'/sys/class/net/{tap}').exists():
+                  break
+              time.sleep(1)
+          print('tap exists:', Path(f'/sys/class/net/{tap}').exists())
+          se.run('ip', 'netns', 'add', ns)
+          resolver_dir = Path('/etc/netns') / ns
+          resolver_dir.mkdir(parents=True)
+          (resolver_dir / 'resolv.conf').write_text('nameserver 127.0.0.1\n', encoding='ascii')
+          se.run('ip', 'netns', 'exec', ns, 'sysctl', '-qw', 'net.ipv6.conf.all.disable_ipv6=1', 'net.ipv6.conf.default.disable_ipv6=1')
+          se.run('ip', 'link', 'add', bridge, 'type', 'bridge')
+          se.run('ip', 'link', 'add', peer, 'type', 'veth', 'peer', 'name', 'vpn0', 'netns', ns)
+          for iface in (bridge, peer, tap):
+              if iface != bridge:
+                  se.run('ip', 'link', 'set', iface, 'master', bridge)
+              se.run('ip', 'link', 'set', iface, 'up')
+          se.run('ip', '-n', ns, 'link', 'set', 'lo', 'up')
+          se.run('ip', '-n', ns, 'link', 'set', 'vpn0', 'up')
+          r_conn = vpncmd('AccountConnect', se.ACCOUNT)
+          print('AccountConnect rc:', r_conn.returncode)
+          hook = root / 'dhcp-hook'
+          hook.write_text('#!/bin/sh\necho "HOOK_EVENT=$1 ip=$ip subnet=$subnet router=$router dns=$dns"\n', encoding='utf-8')
+          hook.chmod(0o700)
+          udhcpc = subprocess.Popen(['ip', 'netns', 'exec', ns, 'udhcpc', '-f', '-i', 'vpn0', '-s', str(hook), '-t', '5', '-T', '3'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          for i in range(4):
+              time.sleep(5)
+              st = vpncmd('AccountStatusGet', se.ACCOUNT)
+              safe_lines = [l for l in st.stdout.splitlines() if any(k in l for k in ('Session Status', 'Connection', 'Error', 'Protocol', 'Cipher', 'VLAN', 'Number of')) and 'Server Name' not in l and 'User Name' not in l and 'Hub Name' not in l]
+              print(f'--- t={(i+1)*5}s (udhcpc poll={udhcpc.poll()}, vpn poll={vpn.poll()}) ---')
+              for l in safe_lines[:12]:
+                  print(' ', l)
+          udhcpc.terminate()
+          out, _ = udhcpc.communicate(timeout=5)
+          print('=== udhcpc output ===')
+          print(out)
+          vpn.terminate()
+          PY
